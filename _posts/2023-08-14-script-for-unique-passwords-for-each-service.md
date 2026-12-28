@@ -17,9 +17,9 @@ image:
 
 > Please keep in mind that hashing is a one way operation. 
 
-- The hash generated is stored within the .passwords folder inside of a passworded zip file (the password used is the one chosen inside the script).
+- The hash generated is stored within the .passwords folder inside a zip that is sealed with AES-256 (gpg), using the password you choose inside the script.
 
-- The original plain text of the hash is stored in a passworded zip.
+- The original plain text of the inputs is stored in the same AES-256 sealed container.
 
 - At no point is anything unencrypted written to disk.
 
@@ -41,7 +41,7 @@ image:
 #######################################################
 ## This script requires 135MB of free RAM            ##
 ## Be sure you have installed:                       ##
-##       zip openssl argon2 gocryptfs fuse           ##
+##       zip openssl argon2 gocryptfs fuse gnupg     ##
 #######################################################
 ## What directory do you want to                     ## 
 ## store your password files in?                     ##
@@ -110,7 +110,7 @@ ENCRYPTED_PASSWORD_FILES_LOCATION=~/Documents/.passencrypted-on-disk
 ###################   NOTES    #########################
 ##   -  Mnemonic for remembering argon2 prefs         ##
 ##         13       +      4     =    17              ##
-##         13 interations, 4 cores, N^17 memory       ##
+##         13 interations, 4 cores, 2^17 KiB memory   ##
 ########################################################
 ########################################################
 #####          What does this script do?           #####
@@ -121,7 +121,7 @@ ENCRYPTED_PASSWORD_FILES_LOCATION=~/Documents/.passencrypted-on-disk
 #######################################################
 ## This script requires 136MB of free RAM            ##
 ## Be sure you have installed:                       ##
-##       zip openssl argon2 gocryptfs fuse           ##
+##       zip openssl argon2 gocryptfs fuse gnupg     ##
 #######################################################
 ## What directory do you want to                     ##
 ## store your password files in?                     ##
@@ -132,6 +132,8 @@ ENCRYPTED_PASSWORD_FILES_LOCATION=~/Documents/.passencrypted-on-disk
 #######################################################
 #### == Begin script - no need to edit anything == ####
 #######################################################
+### No wildcard expansion of answers, and a failure anywhere in the hash pipeline counts as a failure
+set -f -o pipefail
 ### Directories are created, using an array and loop:
 password_directories=("$PASSWORD_FILES_LOCATION" "$ENCRYPTED_PASSWORD_FILES_LOCATION")
 ## Loop through password_directories, if current_directory doesnt exist, create it.
@@ -142,35 +144,47 @@ for current_directory in "${password_directories[@]}"; do
 done
 ###
 #######################################################
-#### Benchmark for sleep length assignments
-#######################################################
-### Check if VAR_MIPS_SPEED is in one of the specified ranges
-### Then, assign it an appropriately opinionated value
-VAR_MIPS_SPEED=$(lscpu | grep -oP "BogoMIPS:\s+\K\w+")
-if ((VAR_MIPS_SPEED >= 0 && VAR_MIPS_SPEED <= 3000)); then
-  ENCRYPTION_SPEED=SLOW
-elif ((VAR_MIPS_SPEED >= 3001 && VAR_MIPS_SPEED <= 5999)); then
-  ENCRYPTION_SPEED=OK
-elif ((VAR_MIPS_SPEED >= 6000 && VAR_MIPS_SPEED <= 9000)); then
-  ENCRYPTION_SPEED=GOOD
-else
-  ENCRYPTION_SPEED=GREAT
-fi
-### Define an associative array to map ENCRYPTION_SPEED opinionated values to sleep durations
-declare -A sleep_times
-sleep_times["SLOW"]=12
-sleep_times["OK"]=6
-sleep_times["GOOD"]=4
-sleep_times["GREAT"]=2
-###
-#######################################################
 ### The purpose of this function is to read user input and store it in a variable specified as an argument to the function.
 #######################################################
 function read_data {
-  local data_name="$1"
-  echo -e "Enter data for $data_name to use in this hash:"
-  read -s $data_name
-  declare -g $data_name
+  echo "Enter data for $1 to use in this hash:"
+  read "$1"
+}
+### Secrets are hidden, so they are typed twice to catch typos
+function read_secret {
+  local again
+  while
+    echo "Enter data for $1 to use in this hash (hidden):"; read -s "$1"
+    echo "Enter $1 again:"; read -s again
+    [ "${!1}" != "$again" ]
+  do echo "Those did not match, try again."; done
+}
+function read_answers {
+    read_data GROUP
+    read_data AGE
+    read_data WEBSITE_or_SERVICE
+    read_data USERNAME
+    read_secret ZIP_PASSWORD
+    sleep .5; echo -e "\nEnter now, something that exists only in the contents of your mind:\n(Example: Do not use dogs names, street names, or any known item.)"
+    read_secret YOUR_MIND_ONLY
+        PASWRD1_full=${GROUP}${AGE}${WEBSITE_or_SERVICE}:${USERNAME}${ZIP_PASSWORD}
+        PASWRD1_salt=${GROUP}${WEBSITE_or_SERVICE}${USERNAME}
+}
+### YOUR_MIND_ONLY goes in through stdin, the salt is visible to every user in the process list
+function make_hash {
+  HASH=$(echo -n $PASWRD1_full$YOUR_MIND_ONLY | openssl dgst -sha3-384 | echo -n $(awk '{print $2}') | argon2 "$PASWRD1_salt" -id -e -t 13 -m 17 -p 4 -l 32 | sed 's/.*\$//') && return
+  echo "No hash was made, see the error above. (GROUP + SERVICE + USERNAME must total at least 8 characters)"
+  exit 1
+}
+### Runs on every exit once the folder is open, including Ctrl-C
+function close_folder {
+  kill $(jobs -p) 2>/dev/null; wait 2>/dev/null
+  umount "$PASSWORD_FILES_LOCATION" 2>/dev/null
+  if mountpoint -q "$PASSWORD_FILES_LOCATION"; then
+    echo -e "\nWARNING: your passwords folder is STILL DECRYPTED. Close whatever is using it, then run:\numount $PASSWORD_FILES_LOCATION"
+  else
+    echo -e "\nYour passwords folder is closed and encrypted."
+  fi
 }
 ###
 #######################################################
@@ -180,16 +194,10 @@ read -p "Do you want a quick hash?  (Y/n)   - e.g. (this will not store a passwo
 hashOrNot="${hashOrNot:-Y}"
 if [[ $hashOrNot == "Y" || $hashOrNot == "y" ]]; then
 echo -e "*************************************************************\nAnswer each prompt to generate a hash.\n\n(Example for Group: seniorclass, mymom, personalstuff)"
-    read_data GROUP
-    read_data AGE
-    read_data WEBSITE_or_SERVICE
-    read_data USERNAME
-    read_data ZIP_PASSWORD
-    clear
-        PASWRD1_full=${GROUP}${AGE}${WEBSITE_or_SERVICE}:${USERNAME}${ZIP_PASSWORD}
-        PASWRD1_salt=${GROUP}${WEBSITE_or_SERVICE}${USERNAME}
-    echo -e "Your hashed password is:"
-        echo -n $PASWRD1_full | openssl dgst -sha3-384 | echo -n $(awk '{print $2}') | argon2 ${PASWRD1_salt} -id -e -t 13 -m 17 -p 4 -l 32 | sed 's/.*\$//'
+    read_answers
+    clear -x
+    make_hash
+    echo -e "Your hashed password is:\n$HASH"
 exit;
 fi
 ###
@@ -206,8 +214,8 @@ if [ ! -e "$ENCRYPTED_PASSWORD_FILES_LOCATION/gocryptfs.conf" ]; then
     echo -e "Enter password to encrypt/decypt your passwords folder ( $PASSWORD_FILES_LOCATION ) with:"
     gocryptfs -init $ENCRYPTED_PASSWORD_FILES_LOCATION -deterministic-names -longnamemax 63
 if [ $? -ne 0 ]; then
-    echo "Please re-run script. The passwords you typed did not match. The process has failed."
-  exit;
+    echo "Please re-run script. The folder was not set up, see the error above."
+  exit 1;
 else
   echo -e "\n\nBe SURE you have WRITTEN DOWN or COPIED your MASTER KEY.\n\n"
 fi
@@ -217,13 +225,14 @@ fi
 ### If a gocryptfs folder has been initialized
 ### Mount gocryptfs folder unencrypted to a read/write location
 echo -e -n "**************************************************************\n   Access your on disk gocryptfs encrypted passwords folder\n**************************************************************\nEnter Password:"
-gocryptfs $ENCRYPTED_PASSWORD_FILES_LOCATION $PASSWORD_FILES_LOCATION 2>/dev/null
+gocryptfs $ENCRYPTED_PASSWORD_FILES_LOCATION $PASSWORD_FILES_LOCATION
 if [ $? -ne 0 ]; then
-    echo "Password incorrect. Please re-run script. This process has failed."
-  exit;
+    echo "Please re-run script. The folder could not be opened, see the error above."
+  exit 1;
 else
     echo -e "\n"
 fi
+trap close_folder EXIT
 ###
 #######################################################
 ### Begin reading data from the user for a hash
@@ -231,21 +240,15 @@ fi
 # I wish I could restore cursor position before sending welcome banner
 echo -e "**************************************************************************\n     Welcome to password generator, please follow instructions below\n**************************************************************************\nAnswer each prompt to generate a hash."
 echo -e "\n(Example of a Group: seniorclass, mymom, personalstuff)"
-    read_data GROUP
-    read_data AGE
-    read_data WEBSITE_or_SERVICE
-    read_data USERNAME
-    read_data ZIP_PASSWORD
-        PASWRD1_full=${GROUP}${AGE}${WEBSITE_or_SERVICE}:${USERNAME}${ZIP_PASSWORD}
-        PASWRD1_salt=${GROUP}${WEBSITE_or_SERVICE}${USERNAME}
+    read_answers
 echo -e "\n**********************************************************************\n   Let's pass this data into our hash  (may take up to 30 seconds)\n**********************************************************************"; sleep 1;
-### If the group directory already exists compliment the user, or create the directory
-if [ -d ${PASSWORD_FILES_LOCATION}/.${GROUP} ]
-then
-    echo "I am glad you like this script."
-else
-    mkdir -p ${PASSWORD_FILES_LOCATION}/.${GROUP}
-fi
+make_hash
+### A slash cannot be part of a file name, so it is saved as an underscore
+GROUP_FOLDER="${PASSWORD_FILES_LOCATION}/.${GROUP}"
+ZIP_FILE="${GROUP_FOLDER}/.password-${WEBSITE_or_SERVICE//\//_}"
+FIFO="${ZIP_FILE}--${USERNAME//\//_}"
+### If the group directory already exists compliment the user
+[ -d "$GROUP_FOLDER" ] && echo "I am glad you like this script."
 ###
 #######################################################
 ### Use a fifo to store data while being hashed and zipped
@@ -253,39 +256,34 @@ fi
 ### Use a fifo (a named pipe), instead of writing to disk
 ### We'll be piping to stdin directly. The only gotcha is
 ### You have to pipe the data to fifo, to the background.
-### You need this data to remains in memory for as long
-### As the hashing takes before it can be encrypted.
+### gpg takes its passphrase on fd 3, never on the command line where the process list would show it
 #######################################################
-### This `.txt` file created below is the plain text of the answers originally given above in the read_data function
-mkfifo ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME}.txt && echo -n $PASWRD1_full > ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME}.txt &
-sleep .5
-### The file containing the finished hash is named without the `.txt`
-mkfifo ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME} && echo -n $PASWRD1_full | openssl dgst -sha3-384 | echo -n $(awk '{print $2}') | argon2 ${PASWRD1_salt} -id -e -t 13 -m 17 -p 4 -l 32 | sed 's/.*\$//' > ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME} &
-### Sleep for as long as the hash takes, to keep our file open in the pipe
-sleep ${sleep_times["$ENCRYPTION_SPEED"]};
-### ZIP up both files, `.txt` and hash, with the password that was chosen above.
-zip --fifo --junk-paths -u -P ${ZIP_PASSWORD} ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}.zip ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME}.txt ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME} > /dev/null 2>&1; rm ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME}.txt ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME}
-### Zip time is very fast
-sleep .5;
-### Zip is complete, files are now stored
-### Remove all files used from memory
-rm ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME}.txt ${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}--${USERNAME} > /dev/null 2>&1;
-sleep .5
+mountpoint -q "$PASSWORD_FILES_LOCATION" && mkdir -p "$GROUP_FOLDER" && mkfifo "$FIFO.txt" "$FIFO" && {
+  ### The `.txt` is the plain text of the answers, without YOUR_MIND_ONLY. The finished hash has no `.txt`
+  echo -n $PASWRD1_full > "$FIFO.txt" &
+  echo "$HASH" > "$FIFO" &
+  ### zip packs both files on a pipe, gpg seals the pipe with AES-256
+  zip -q --fifo --junk-paths - "$FIFO.txt" "$FIFO" |
+    gpg --batch --yes -z 0 -c --cipher-algo AES256 --pinentry-mode loopback --passphrase-fd 3 -o "$FIFO.zip.gpg" 3<<<"$ZIP_PASSWORD"
+}
+SAVED=$?
+rm -f "$FIFO.txt" "$FIFO"
 #######################################################
-### Unmount unencypted gocryptfs folder and notify user
+### Notify user, close_folder unmounts on exit
 #######################################################
+if [ $SAVED -eq 0 ]; then
 echo -e "\n*************************\n**********DONE!**********\n*************************"; sleep .5;
 echo -e "An archive of your password was created.\nPlease take care to keep this gocrypt folder properly encrypted."; sleep .5;
-umount $PASSWORD_FILES_LOCATION 2>/dev/null
-echo -e "\nYour passwords folder is currently encrypted, and has a passworded zip\nwith 'the zip password' that you set earlier.\n"; sleep 1;
 echo -e "You can access the encrypted passwords folder again with the command:"
 echo -e "gocryptfs $ENCRYPTED_PASSWORD_FILES_LOCATION $PASSWORD_FILES_LOCATION"
-echo -e "\nYour hashed and unhashed information is stored in:"
-echo -e "${PASSWORD_FILES_LOCATION}/.${GROUP}/.password-${WEBSITE_or_SERVICE}.zip\n"
-### Password is hashed one more time for display in the terminal
-echo -e "Your final hashed password is:"
-echo -n $PASWRD1_full | openssl dgst -sha3-384 | echo -n $(awk '{print $2}') | argon2 ${PASWRD1_salt} -id -e -t 13 -m 17 -p 4 -l 32 | sed 's/.*\$//'
-
+echo -e "\nYour hashed and unhashed information, with an exemption for \n'something that exists only in the contents of your mind', is stored in:"
+echo -e "$FIFO.zip.gpg\n"
+echo -e "Open it later with:  gpg -d \"$FIFO.zip.gpg\" > out.zip   (then: unzip out.zip)"
+else
+echo -e "\nNOT SAVED, see the error above. The hash below is correct, but no archive holds it.\n"
+fi
+echo -e "Your final hashed password is:\n$HASH"
+exit $SAVED
 ```
 
 - Script can be found [here](https://raw.githubusercontent.com/MarcusHoltz/password-hash-script/main/generate-password.sh), on my Github account.
@@ -302,6 +300,7 @@ echo -n $PASWRD1_full | openssl dgst -sha3-384 | echo -n $(awk '{print $2}') | a
 # Age - random number data, but also, reminds the user to change their password yearly. If you try and hash 23 and it doesnt work, hash 22, and it does -- that reminds you to update the hash to this years age. 
 # Service - Very important. This helps name all the files, is also used in the salt.
 # Username - Should be different for each site. Also used for the salt.
+# Your Mind - something that exists exclusively in the contents of your mind added to the text that gets hashed, never saved. Leave it blank for the same hash as before this was added.
 #################################################
 ```
 
@@ -312,7 +311,7 @@ echo -n $PASWRD1_full | openssl dgst -sha3-384 | echo -n $(awk '{print $2}') | a
 
 To do this, we'll be piping to stdin directly. 
 
-The only gotcha is when the data is piped to fifo it needs to run in the background. We need this data to remain in memory for as long as the hashing takes -- before it can be encrypted.
+The only gotcha is when the data is piped to fifo it needs to run in the background. We need this data to remain in memory until zip has read it and gpg has encrypted it.
 
 Then just remove the file and it's gone from memory, never on disk.
 
@@ -418,7 +417,7 @@ You need to keep your `iterations` **higher than `10`** to keep entropy in the m
 
 ##### Length of Hash
 
-In this example, the last value on our parameters, we're using 32 bits. This creates a hash like MD5 or any other:
+In this example, the last value on our parameters, we're using 32 bytes (256 bits). It is printed as 43 characters:
 
 - `-l 32`
 
@@ -521,6 +520,17 @@ Example:
 `abcdefghijklmn` --> `abcdefg`
 
 also, max character requirements. If there's a 16 char max, make it a 15 char password, (N - 1).  
+
+## Good to know
+
+- Group + Service + Username must total at least 8 characters, Argon2 needs that much salt.
+- The two secrets are hidden and typed twice. The other answers show as you type.
+- A `/` in the service or username is saved as `_` in the file name. The hash still uses the `/`.
+- Saved files end in `.zip.gpg`, sealed with AES-256. Open one with `gpg -d file.zip.gpg > out.zip`, then `unzip out.zip`.
+- If the archive could not be written, the script says `NOT SAVED` and still prints the hash.
+- The passwords folder is closed on every exit, including Ctrl-C. If it is in use, the script warns that it is `STILL DECRYPTED`.
+
+* * *
 
 Thanks! Good Luck!
 
@@ -640,11 +650,3 @@ Why did I do this?
 
 
 * * *
-
-* * *
-
-## Having trouble?
-
-For a one-time donation you can get one-on-one troubleshooting support for any of my guides/projects. I'll help you fix any issue you may have encountered regarding usage/deployment of one of my guides or projects. More info in my [Github Sponsors profile](https://github.com/sponsors/MarcusHoltz).
-
-<iframe src="https://github.com/sponsors/MarcusHoltz/card" title="By sponsoring me, you're supporting my ongoing work and everything you've come to know me by -- cutting-edge and resilient systems with vigilant monitoring practices." height="225" width="600" style="border: 0;"></iframe>
